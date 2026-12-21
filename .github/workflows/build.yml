@@ -1,0 +1,488 @@
+name: Build SunnyAir VST3
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the VST3 SDK
+        run: git clone --recursive --depth 1 --shallow-submodules https://github.com/steinbergmedia/vst3sdk.git
+      - name: Write the SunnyAir plugin
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force sunnyair | Out-Null
+          @'
+          #include "public.sdk/source/main/pluginfactory.h"
+          #include "public.sdk/source/vst/vstaudioeffect.h"
+          #include "public.sdk/source/vst/vsteditcontroller.h"
+          #include "pluginterfaces/vst/ivstparameterchanges.h"
+          #include "base/source/fstreamer.h"
+          #include "vstgui/plugin-bindings/vst3editor.h"
+          #include <xmmintrin.h>
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdio>
+          #include <string>
+          #include <vector>
+
+          using namespace Steinberg;
+          using namespace Steinberg::Vst;
+          using namespace VSTGUI;
+
+          enum { kAir = 0, kReverb = 1, kMix = 2, kAuto = 3, kMeter = 10 };
+          constexpr int kBands = 24;
+          static const FUID kProcessorID (0x3C91A7D2, 0x6E0B4C85, 0xA1F4729B, 0x58D30E6C);
+          static const FUID kControllerID (0xB7524E19, 0x0D8A4F36, 0x925C1BE7, 0x4A6F83D0);
+
+          struct Comb
+          {
+              std::vector<float> b; size_t i = 0; float lp = 0;
+              void size (double n) { b.assign ((size_t)n + 1, 0.f); i = 0; lp = 0; }
+              float comb (float x, float fb)
+              {
+                  float y = b[i]; lp += 0.6f * (y - lp);
+                  b[i] = x + lp * fb; i = (i + 1) % b.size (); return y;
+              }
+              float allpass (float x)
+              {
+                  float y = b[i]; b[i] = x + y * 0.5f; i = (i + 1) % b.size (); return y - x;
+              }
+          };
+
+          struct Channel
+          {
+              float lp = 0, lp2 = 0, dc = 0, env = 0;
+              Comb c[4], a[2];
+          };
+
+          struct Band { float b = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0, level = 0; };
+
+          class Processor : public AudioEffect
+          {
+          public:
+              Processor () { setControllerClass (kControllerID); }
+              static FUnknown* make (void*) { return (IAudioProcessor*)new Processor; }
+
+              tresult PLUGIN_API initialize (FUnknown* context) SMTG_OVERRIDE
+              {
+                  tresult r = AudioEffect::initialize (context);
+                  if (r != kResultOk) return r;
+                  addAudioInput (STR16 ("Input"), SpeakerArr::kStereo);
+                  addAudioOutput (STR16 ("Output"), SpeakerArr::kStereo);
+                  return kResultOk;
+              }
+
+              tresult PLUGIN_API setupProcessing (ProcessSetup& setup) SMTG_OVERRIDE
+              {
+                  fs = setup.sampleRate;
+                  reset ();
+                  return AudioEffect::setupProcessing (setup);
+              }
+
+              tresult PLUGIN_API setActive (TBool state) SMTG_OVERRIDE
+              {
+                  if (state) reset ();
+                  return AudioEffect::setActive (state);
+              }
+
+              uint32 PLUGIN_API getTailSamples () SMTG_OVERRIDE { return (uint32)(4.0 * fs); }
+
+              void reset ()
+              {
+                  const int combs[4] = {1116, 1277, 1422, 1557}, alls[2] = {556, 341};
+                  for (int c = 0; c < 2; c++)
+                  {
+                      ch[c] = Channel ();
+                      for (int i = 0; i < 4; i++) ch[c].c[i].size ((combs[i] + 23 * c) * fs / 44100.0);
+                      for (int i = 0; i < 2; i++) ch[c].a[i].size ((alls[i] + 23 * c) * fs / 44100.0);
+                  }
+                  for (int i = 0; i < kBands; i++)
+                  {
+                      double f = std::min (40.0 * std::pow (450.0, i / 23.0), 0.45 * fs);
+                      double w = 6.283185307 * f / fs, al = std::sin (w) / 8.0;
+                      bands[i] = Band ();
+                      bands[i].b = (float)(al / (1 + al));
+                      bands[i].a1 = (float)(-2 * std::cos (w) / (1 + al));
+                      bands[i].a2 = (float)((1 - al) / (1 + al));
+                  }
+                  inPow = outPow = 0;
+                  sAir = (float)air; sRev = (float)reverb; sMix = (float)mix;
+              }
+
+              tresult PLUGIN_API process (ProcessData& data) SMTG_OVERRIDE
+              {
+                  if (auto* changes = data.inputParameterChanges)
+                      for (int32 i = 0; i < changes->getParameterCount (); i++)
+                      {
+                          auto* q = changes->getParameterData (i);
+                          if (!q) continue;
+                          int32 offset; ParamValue v;
+                          if (q->getPoint (q->getPointCount () - 1, offset, v) != kResultOk) continue;
+                          if (q->getParameterId () == kAir) air = v;
+                          if (q->getParameterId () == kReverb) reverb = v;
+                          if (q->getParameterId () == kMix) mix = v;
+                          if (q->getParameterId () == kAuto) autoGain = v > 0.5;
+                      }
+                  if (data.numInputs == 0 || data.numOutputs == 0 || data.numSamples == 0)
+                      return kResultOk;
+
+                  int32 nIn = data.inputs[0].numChannels, nOut = data.outputs[0].numChannels;
+                  if (nIn < 1 || nOut < 1) return kResultOk;
+                  _MM_SET_FLUSH_ZERO_MODE (_MM_FLUSH_ZERO_ON);
+                  float** in = data.inputs[0].channelBuffers32;
+                  float** out = data.outputs[0].channelBuffers32;
+
+                  auto coef = [this] (double hz) { return (float)(1.0 - std::exp (-6.283185307 * hz / fs)); };
+                  float shelf = coef (6500), excite = coef (9000), dcC = coef (2000);
+                  float fast = coef (30), slow = coef (0.6), smooth = coef (25);
+
+                  for (int32 s = 0; s < data.numSamples; s++)
+                  {
+                      sAir += smooth * ((float)air - sAir);
+                      sRev += smooth * ((float)reverb - sRev);
+                      sMix += smooth * ((float)mix - sMix);
+                      float dry[2] = {in[0][s], in[nIn > 1 ? 1 : 0][s]}, wet[2];
+
+                      for (int c = 0; c < 2; c++)
+                      {
+                          Channel& h = ch[c];
+                          float x = dry[c];
+                          h.lp += shelf * (x - h.lp);
+                          float hi = x - h.lp;
+                          // Dynamic shelf: less boost when the top end is already loud
+                          h.env += fast * (std::fabs (hi) - h.env);
+                          float boost = 2.5f * sAir / (1.f + 8.f * h.env);
+                          // Exciter: asymmetric saturation of the very top, DC removed
+                          h.lp2 += excite * (hi - h.lp2);
+                          float sat = std::tanh (4.f * (hi - h.lp2) + 0.5f) - 0.46211716f;
+                          h.dc += dcC * (sat - h.dc);
+                          float bright = x + boost * hi + 0.12f * sAir * (sat - h.dc);
+
+                          float tail = 0;
+                          for (auto& cb : h.c) tail += cb.comb (bright * 0.12f, 0.78f + 0.1f * sRev);
+                          for (auto& ap : h.a) tail = ap.allpass (tail);
+                          wet[c] = bright + 0.8f * sRev * tail;
+                      }
+
+                      float pi = dry[0] * dry[0] + dry[1] * dry[1];
+                      if (pi > 1e-7f)
+                      {
+                          inPow += slow * (pi - inPow);
+                          outPow += slow * (wet[0] * wet[0] + wet[1] * wet[1] - outPow);
+                      }
+                      float comp = autoGain ? std::sqrt ((inPow + 1e-9f) / (outPow + 1e-9f)) : 1.f;
+                      comp = std::max (0.25f, std::min (2.f, comp));
+
+                      float mono = 0;
+                      for (int c = 0; c < 2; c++)
+                      {
+                          float y = dry[c] + sMix * (wet[c] * comp - dry[c]);
+                          if (c < nOut) out[c][s] = y;
+                          mono += 0.5f * y;
+                      }
+                      for (auto& b : bands)
+                      {
+                          float y = b.b * mono + b.z1;
+                          b.z1 = b.z2 - b.a1 * y;
+                          b.z2 = -b.b * mono - b.a2 * y;
+                          b.level = std::max (std::fabs (y), b.level * 0.9995f);
+                      }
+                  }
+                  data.outputs[0].silenceFlags = 0;
+
+                  if (auto* meters = data.outputParameterChanges)
+                      for (int i = 0; i < kBands; i++)
+                      {
+                          int32 index = 0, point = 0;
+                          ParamID id = kMeter + i;
+                          double db = 20.0 * std::log10 (bands[i].level + 1e-9);
+                          if (auto* q = meters->addParameterData (id, index))
+                              q->addPoint (0, std::max (0.0, std::min (1.0, (db + 60.0) / 60.0)), point);
+                      }
+                  return kResultOk;
+              }
+
+              tresult PLUGIN_API getState (IBStream* state) SMTG_OVERRIDE
+              {
+                  IBStreamer s (state, kLittleEndian);
+                  s.writeDouble (air); s.writeDouble (reverb); s.writeDouble (mix);
+                  s.writeBool (autoGain);
+                  return kResultOk;
+              }
+
+              tresult PLUGIN_API setState (IBStream* state) SMTG_OVERRIDE
+              {
+                  IBStreamer s (state, kLittleEndian);
+                  if (!s.readDouble (air) || !s.readDouble (reverb) || !s.readDouble (mix) ||
+                      !s.readBool (autoGain)) return kResultFalse;
+                  return kResultOk;
+              }
+
+          private:
+              double fs = 44100, air = 0.35, reverb = 0.15, mix = 1.0;
+              bool autoGain = true;
+              float sAir = 0, sRev = 0, sMix = 1, inPow = 0, outPow = 0;
+              Channel ch[2];
+              Band bands[kBands];
+          };
+
+          static void text (CDrawContext* dc, const char* t, CRect r, double size, CColor col)
+          {
+              auto font = makeOwned<CFontDesc> ("Segoe UI", size, kBoldFace);
+              dc->setFont (font);
+              dc->setFontColor (col);
+              dc->drawString (t, r, kCenterText);
+          }
+
+          // Background, title and live spectrum
+          class Panel : public CView
+          {
+          public:
+              Panel (EditController* c) : CView (CRect (0, 0, 520, 360)), ctl (c)
+              {
+                  setMouseEnabled (false);
+                  timer = makeOwned<CVSTGUITimer> ([this] (CVSTGUITimer*) {
+                      for (int i = 0; i < kBands; i++)
+                          shown[i] = std::max ((float)ctl->getParamNormalized (kMeter + i), shown[i] * 0.85f);
+                      invalidRect (CRect (0, 0, 520, 184));
+                  }, 33);
+              }
+
+              void draw (CDrawContext* dc) override
+              {
+                  dc->setDrawMode (kAntiAliasing);
+                  for (int y = 0; y < 184; y += 2)
+                  {
+                      dc->setFillColor (CColor (7 + y / 16, 18 + y / 6, 42 + y / 3));
+                      dc->drawRect (CRect (0, y, 520, y + 2), kDrawFilled);
+                  }
+                  for (int y = 184; y < 360; y += 2)
+                  {
+                      int t = (y - 184) / 6;
+                      dc->setFillColor (CColor (226 - t, 241 - t / 2, 253));
+                      dc->drawRect (CRect (0, y, 520, y + 2), kDrawFilled);
+                  }
+                  text (dc, "S U N N Y A I R", CRect (0, 12, 520, 38), 17, kWhiteCColor);
+                  for (int i = 0; i < kBands; i++)
+                  {
+                      double x = 22 + i * 20, top = 158 - 108 * shown[i];
+                      dc->setFillColor (CColor (137, 207, 240, 150));
+                      dc->drawRect (CRect (x, top, x + 16, 159), kDrawFilled);
+                      dc->setFillColor (kWhiteCColor);
+                      dc->drawRect (CRect (x, top - 2, x + 16, top), kDrawFilled);
+                  }
+                  CColor dim (185, 220, 245);
+                  text (dc, "100", CRect (79, 163, 119, 179), 10, dim);
+                  text (dc, "1k", CRect (252, 163, 292, 179), 10, dim);
+                  text (dc, "10k", CRect (426, 163, 466, 179), 10, dim);
+                  setDirty (false);
+              }
+
+          private:
+              EditController* ctl;
+              float shown[kBands] = {};
+              SharedPointer<CVSTGUITimer> timer;
+          };
+
+          class Knob : public CKnob
+          {
+          public:
+              Knob () : CKnob (CRect (0, 0, 1, 1), nullptr, -1, nullptr, nullptr) {}
+
+              void draw (CDrawContext* dc) override
+              {
+                  CRect v = getViewSize ();
+                  double w = v.getWidth (), x = v.left + w / 2, y = v.top + w / 2, R = w / 2 - 8;
+                  auto circle = [&] (double r, double dy) { return CRect (x - r, y - r + dy, x + r, y + r + dy); };
+                  float val = getValueNormalized ();
+                  dc->setDrawMode (kAntiAliasing);
+                  // soft shadow, white cap, then the value ring
+                  for (int i = 6; i > 0; i--)
+                  {
+                      dc->setFillColor (CColor (20, 50, 100, 10));
+                      dc->drawEllipse (circle (R - 9 + i, 5), kDrawFilled);
+                  }
+                  dc->setFillColor (CColor (250, 253, 255));
+                  dc->drawEllipse (circle (R - 9, 0), kDrawFilled);
+                  dc->setLineWidth (4);
+                  dc->setFrameColor (CColor (170, 200, 230));
+                  dc->drawArc (circle (R, 0), 135.f, 45.f, kDrawStroked);
+                  if (val > 0.005f)
+                  {
+                      dc->setFrameColor (CColor (50, 140, 220));
+                      dc->drawArc (circle (R, 0), 135.f, 135.f + 270.f * val, kDrawStroked);
+                  }
+                  double a = (135.0 + 270.0 * val) * 3.14159265 / 180.0;
+                  dc->setLineWidth (3);
+                  dc->setFrameColor (CColor (14, 36, 76));
+                  dc->drawLine (CPoint (x + std::cos (a) * (R - 22), y + std::sin (a) * (R - 22)),
+                                CPoint (x + std::cos (a) * (R - 12), y + std::sin (a) * (R - 12)));
+                  char num[8];
+                  std::snprintf (num, sizeof (num), "%d", (int)(val * 100 + 0.5f));
+                  CColor ink (14, 36, 76);
+                  text (dc, num, CRect (v.left, y - 14, v.right, y + 14), w > 100 ? 24 : 15, ink);
+                  const char* name = getTag () == kAir ? "AIR" : getTag () == kReverb ? "REVERB" : "MIX";
+                  text (dc, name, CRect (v.left, v.bottom - 16, v.right, v.bottom), 12, ink);
+                  setDirty (false);
+              }
+          };
+
+          class Toggle : public COnOffButton
+          {
+          public:
+              Toggle () : COnOffButton (CRect (0, 0, 1, 1)) {}
+              void draw (CDrawContext* dc) override
+              {
+                  bool on = getValueNormalized () > 0.5f;
+                  dc->setFillColor (on ? CColor (14, 36, 76) : CColor (255, 255, 255));
+                  dc->drawRect (getViewSize (), kDrawFilled);
+                  text (dc, on ? "AUTO GAIN ON" : "AUTO GAIN OFF", getViewSize (), 11,
+                        on ? CColor (255, 255, 255) : CColor (14, 36, 76));
+                  setDirty (false);
+              }
+          };
+
+          // Resizable editor, locked to 520:360
+          class Editor : public VST3Editor
+          {
+          public:
+              using VST3Editor::VST3Editor;
+
+              tresult PLUGIN_API canResize () override { return kResultTrue; }
+
+              tresult PLUGIN_API checkSizeConstraint (ViewRect* r) override
+              {
+                  double z = std::max (0.75 * scale, std::min (2.0 * scale, r->getWidth () / 520.0));
+                  r->right = r->left + (int32)(520 * z + 0.5);
+                  r->bottom = r->top + (int32)(360 * z + 0.5);
+                  return kResultTrue;
+              }
+
+              tresult PLUGIN_API onSize (ViewRect* r) override
+              {
+                  CPluginView::onSize (r);
+                  if (getFrame () && !busy)
+                  {
+                      busy = true;
+                      setZoomFactor (r->getWidth () / (520.0 * scale));
+                      busy = false;
+                  }
+                  return kResultTrue;
+              }
+
+              tresult PLUGIN_API setContentScaleFactor (ScaleFactor f) override
+              {
+                  scale = f;
+                  return VST3Editor::setContentScaleFactor (f);
+              }
+
+          private:
+              double scale = 1.0;
+              bool busy = false;
+          };
+
+          class Controller : public EditController, public VST3EditorDelegate
+          {
+          public:
+              static FUnknown* make (void*) { return (IEditController*)new Controller; }
+
+              tresult PLUGIN_API initialize (FUnknown* context) SMTG_OVERRIDE
+              {
+                  tresult r = EditController::initialize (context);
+                  if (r != kResultOk) return r;
+                  const int32 flags = ParameterInfo::kCanAutomate;
+                  parameters.addParameter (STR16 ("Air"), nullptr, 0, 0.35, flags, kAir);
+                  parameters.addParameter (STR16 ("Reverb"), nullptr, 0, 0.15, flags, kReverb);
+                  parameters.addParameter (STR16 ("Mix"), nullptr, 0, 1.0, flags, kMix);
+                  parameters.addParameter (STR16 ("Auto Gain"), nullptr, 1, 1.0, flags, kAuto);
+                  for (int i = 0; i < kBands; i++)
+                      parameters.addParameter (STR16 ("Meter"), nullptr, 0, 0.0,
+                          ParameterInfo::kIsReadOnly | ParameterInfo::kIsHidden, kMeter + i);
+                  return kResultOk;
+              }
+
+              tresult PLUGIN_API setComponentState (IBStream* state) SMTG_OVERRIDE
+              {
+                  IBStreamer s (state, kLittleEndian);
+                  double a, r, m; bool g;
+                  if (!s.readDouble (a) || !s.readDouble (r) || !s.readDouble (m) || !s.readBool (g))
+                      return kResultFalse;
+                  setParamNormalized (kAir, a);
+                  setParamNormalized (kReverb, r);
+                  setParamNormalized (kMix, m);
+                  setParamNormalized (kAuto, g ? 1 : 0);
+                  return kResultOk;
+              }
+
+              IPlugView* PLUGIN_API createView (const char* name) SMTG_OVERRIDE
+              {
+                  if (std::string (name) != ViewType::kEditor) return nullptr;
+                  auto* e = new Editor (this, "view", "sunnyair.uidesc");
+                  e->setAllowedZoomFactors ({0.75, 1.0, 1.25, 1.5, 2.0});
+                  return e;
+              }
+
+              void didOpen (VST3Editor* e) override { e->getFrame ()->setKnobMode (kLinearMode); }
+
+              CView* createCustomView (UTF8StringPtr name, const UIAttributes&,
+                                       const IUIDescription*, VST3Editor*) override
+              {
+                  std::string n (name);
+                  if (n == "Panel") return new Panel (this);
+                  if (n == "Knob") return new Knob ();
+                  if (n == "Toggle") return new Toggle ();
+                  return nullptr;
+              }
+          };
+
+          BEGIN_FACTORY_DEF ("SunnyAir", "", "")
+              DEF_CLASS2 (INLINE_UID_FROM_FUID (kProcessorID), PClassInfo::kManyInstances,
+                          kVstAudioEffectClass, "SunnyAir", Vst::kDistributable, "Fx|EQ",
+                          "1.0.0", kVstVersionString, Processor::make)
+              DEF_CLASS2 (INLINE_UID_FROM_FUID (kControllerID), PClassInfo::kManyInstances,
+                          kVstComponentControllerClass, "SunnyAir Controller", 0, "",
+                          "1.0.0", kVstVersionString, Controller::make)
+          END_FACTORY
+          '@ | Set-Content sunnyair/sunnyair.cpp -Encoding utf8
+          @'
+          cmake_minimum_required(VERSION 3.25)
+          project(SunnyAir VERSION 1.0.0)
+          set(CMAKE_CXX_STANDARD 17)
+          set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF)
+          set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES OFF)
+          set(SMTG_ENABLE_VSTGUI_SUPPORT ON)
+          set(SMTG_CREATE_PLUGIN_LINK OFF)
+          set(vst3sdk_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../vst3sdk")
+          add_subdirectory(${vst3sdk_SOURCE_DIR} vst3sdk)
+          smtg_enable_vst3_sdk()
+          smtg_add_vst3plugin(SunnyAir sunnyair.cpp)
+          target_link_libraries(SunnyAir PRIVATE sdk vstgui_support)
+          smtg_target_add_plugin_resources(SunnyAir RESOURCES sunnyair.uidesc)
+          '@ | Set-Content sunnyair/CMakeLists.txt -Encoding utf8
+          @'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <vstgui-ui-description version="1">
+            <template name="view" class="CViewContainer" origin="0, 0" size="520, 360">
+              <view class="CView" custom-view-name="Panel" origin="0, 0" size="520, 360"/>
+              <view class="CKnob" custom-view-name="Knob" origin="42, 194" size="144, 160" control-tag="Air"/>
+              <view class="CKnob" custom-view-name="Knob" origin="334, 194" size="144, 160" control-tag="Reverb"/>
+              <view class="CKnob" custom-view-name="Knob" origin="220, 198" size="80, 98" control-tag="Mix"/>
+              <view class="COnOffButton" custom-view-name="Toggle" origin="207, 314" size="106, 26" control-tag="Auto"/>
+            </template>
+            <control-tags>
+              <control-tag name="Air" tag="0"/>
+              <control-tag name="Reverb" tag="1"/>
+              <control-tag name="Mix" tag="2"/>
+              <control-tag name="Auto" tag="3"/>
+            </control-tags>
+          </vstgui-ui-description>
+          '@ | Set-Content sunnyair/sunnyair.uidesc -Encoding utf8
+      - name: Configure
+        run: cmake -S sunnyair -B build
+      - name: Build
+        run: cmake --build build --config Release --target SunnyAir
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SunnyAir
+          path: build/VST3/Release/
+          if-no-files-found: error
