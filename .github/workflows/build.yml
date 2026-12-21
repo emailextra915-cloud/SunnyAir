@@ -390,6 +390,7 @@ jobs:
               {
                   tresult r = EditController::initialize (context);
                   if (r != kResultOk) return r;
+                  setKnobMode (Steinberg::Vst::kLinearMode); // drag up/down to turn
                   const int32 flags = ParameterInfo::kCanAutomate;
                   parameters.addParameter (STR16 ("Air"), nullptr, 0, 0.35, flags, kAir);
                   parameters.addParameter (STR16 ("Reverb"), nullptr, 0, 0.15, flags, kReverb);
@@ -421,8 +422,6 @@ jobs:
                   e->setAllowedZoomFactors ({0.75, 1.0, 1.25, 1.5, 2.0});
                   return e;
               }
-
-              void didOpen (VST3Editor* e) override { e->getFrame ()->setKnobMode (VSTGUI::kLinearMode); }
 
               CView* createCustomView (UTF8StringPtr name, const UIAttributes&,
                                        const IUIDescription*, VST3Editor*) override
