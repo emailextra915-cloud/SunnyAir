@@ -422,7 +422,7 @@ jobs:
                   return e;
               }
 
-              void didOpen (VST3Editor* e) override { e->getFrame ()->setKnobMode (kLinearMode); }
+              void didOpen (VST3Editor* e) override { e->getFrame ()->setKnobMode (VSTGUI::kLinearMode); }
 
               CView* createCustomView (UTF8StringPtr name, const UIAttributes&,
                                        const IUIDescription*, VST3Editor*) override
