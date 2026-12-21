@@ -40,8 +40,12 @@ jobs:
               void size (double n) { b.assign ((size_t)n + 1, 0.f); i = 0; lp = 0; }
               float comb (float x, float fb)
               {
-                  float y = b[i]; lp += 0.6f * (y - lp);
+                  float y = b[i]; lp += 0.75f * (y - lp);
                   b[i] = x + lp * fb; i = (i + 1) % b.size (); return y;
+              }
+              float delay (float x)
+              {
+                  float y = b[i]; b[i] = x; i = (i + 1) % b.size (); return y;
               }
               float allpass (float x)
               {
@@ -51,8 +55,8 @@ jobs:
 
           struct Channel
           {
-              float lp = 0, lp2 = 0, dc = 0, env = 0;
-              Comb c[4], a[2];
+              float lp = 0, lp2 = 0, lp3 = 0, low = 0, dc = 0, env = 0;
+              Comb pre, c[8], a[4];
           };
 
           struct Band { float b = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0, level = 0; };
@@ -85,16 +89,17 @@ jobs:
                   return AudioEffect::setActive (state);
               }
 
-              uint32 PLUGIN_API getTailSamples () SMTG_OVERRIDE { return (uint32)(4.0 * fs); }
+              uint32 PLUGIN_API getTailSamples () SMTG_OVERRIDE { return (uint32)(8.0 * fs); }
 
               void reset ()
               {
-                  const int combs[4] = {1116, 1277, 1422, 1557}, alls[2] = {556, 341};
+                  const int combs[8] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617}, alls[4] = {556, 441, 341, 225};
                   for (int c = 0; c < 2; c++)
                   {
                       ch[c] = Channel ();
-                      for (int i = 0; i < 4; i++) ch[c].c[i].size ((combs[i] + 23 * c) * fs / 44100.0);
-                      for (int i = 0; i < 2; i++) ch[c].a[i].size ((alls[i] + 23 * c) * fs / 44100.0);
+                      ch[c].pre.size (0.028 * fs);
+                      for (int i = 0; i < 8; i++) ch[c].c[i].size ((combs[i] * 1.25 + 61 * c) * fs / 44100.0);
+                      for (int i = 0; i < 4; i++) ch[c].a[i].size ((alls[i] + 37 * c) * fs / 44100.0);
                   }
                   for (int i = 0; i < kBands; i++)
                   {
@@ -133,7 +138,7 @@ jobs:
                   float** out = data.outputs[0].channelBuffers32;
 
                   auto coef = [this] (double hz) { return (float)(1.0 - std::exp (-6.283185307 * hz / fs)); };
-                  float shelf = coef (6500), excite = coef (9000), dcC = coef (2000);
+                  float sparkle = coef (12000), lowCut = coef (220), shelf = coef (6000), excite = coef (9000), dcC = coef (2000);
                   float fast = coef (30), slow = coef (0.6), smooth = coef (25);
 
                   for (int32 s = 0; s < data.numSamples; s++)
@@ -141,7 +146,7 @@ jobs:
                       sAir += smooth * ((float)air - sAir);
                       sRev += smooth * ((float)reverb - sRev);
                       sMix += smooth * ((float)mix - sMix);
-                      float dry[2] = {in[0][s], in[nIn > 1 ? 1 : 0][s]}, wet[2];
+                      float dry[2] = {in[0][s], in[nIn > 1 ? 1 : 0][s]}, wet[2], room[2];
 
                       for (int c = 0; c < 2; c++)
                       {
@@ -151,18 +156,28 @@ jobs:
                           float hi = x - h.lp;
                           // Dynamic shelf: less boost when the top end is already loud
                           h.env += fast * (std::fabs (hi) - h.env);
-                          float boost = 2.5f * sAir / (1.f + 8.f * h.env);
+                          float duck = sAir / (1.f + 6.f * h.env);
+                          h.lp3 += sparkle * (x - h.lp3);
                           // Exciter: asymmetric saturation of the very top, DC removed
                           h.lp2 += excite * (hi - h.lp2);
                           float sat = std::tanh (4.f * (hi - h.lp2) + 0.5f) - 0.46211716f;
                           h.dc += dcC * (sat - h.dc);
-                          float bright = x + boost * hi + 0.12f * sAir * (sat - h.dc);
+                          float bright = x + duck * (2.2f * hi + 2.f * (x - h.lp3)) + 0.2f * sAir * (sat - h.dc);
 
                           float tail = 0;
-                          for (auto& cb : h.c) tail += cb.comb (bright * 0.12f, 0.78f + 0.1f * sRev);
+                          // Pre-delay and low cut keep the dry sound clear in front of the room
+                          h.low += lowCut * (bright - h.low);
+                          float send = h.pre.delay (bright - h.low) * 0.05f;
+                          for (auto& cb : h.c) tail += cb.comb (send, 0.84f + 0.1f * sRev);
                           for (auto& ap : h.a) tail = ap.allpass (tail);
-                          wet[c] = bright + 0.8f * sRev * tail;
+                          wet[c] = bright;
+                          room[c] = tail;
                       }
+
+                      // Widen the reverb by boosting the difference between left and right
+                      float mid = 0.5f * (room[0] + room[1]), side = 0.8f * (room[0] - room[1]);
+                      wet[0] += sRev * (mid + side);
+                      wet[1] += sRev * (mid - side);
 
                       float pi = dry[0] * dry[0] + dry[1] * dry[1];
                       if (pi > 1e-7f)
